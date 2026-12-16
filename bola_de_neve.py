@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
 Bola de Neve - simulador de renda fixa
-Tesouro Direto + Debentures (ANBIMA) + LCI/LCA cadastradas por voce.
+Tesouro Direto + Debentures (ANBIMA) + LCI/LCA/CDB/caixinhas cadastradas por voce.
 So usa a biblioteca padrao do Python (tkinter, urllib, csv, json).
 """
 import csv
@@ -106,6 +106,17 @@ def txt_taxa(idx, taxa):
     if idx == "PRE":
         return f"{pct(taxa)} a.a."
     return f"{IDX_NOME.get(idx, idx)} {pct(taxa)}"
+
+
+DATA_DIARIA = date(2099, 12, 31)  # caixinha / liquidez diaria: sem vencimento
+
+
+def diaria(venc):
+    return para_data(venc) >= DATA_DIARIA
+
+
+def txt_venc(venc):
+    return "liquidez diária" if diaria(venc) else br_data(venc)
 
 
 def ler_json(caminho, padrao):
@@ -568,7 +579,7 @@ class App:
         self.e_busca = campo(filtro, 28)
         self.e_busca.pack(side="left", padx=6)
         self.e_busca.bind("<KeyRelease>", lambda e: self.preencher_tabela())
-        self.cb_origem = ttk.Combobox(filtro, values=["Todos", "Tesouro", "Debênture", "LCI/LCA"],
+        self.cb_origem = ttk.Combobox(filtro, values=["Todos", "Tesouro", "Debênture", "Bancos"],
                                       state="readonly", width=12)
         self.cb_origem.set("Todos")
         self.cb_origem.pack(side="left", padx=6)
@@ -578,7 +589,7 @@ class App:
         self.cb_idx.set("Todos")
         self.cb_idx.pack(side="left", padx=6)
         self.cb_idx.bind("<<ComboboxSelected>>", lambda e: self.preencher_tabela())
-        botao(filtro, "➕ Cadastrar LCI/LCA", COR["amarelo"], self.janela_lci).pack(side="right")
+        botao(filtro, "➕ Cadastrar LCI/LCA/CDB/Caixinha", COR["amarelo"], self.janela_lci).pack(side="right")
 
         q, self.tv = tabela(esq, ("Origem", "Título", "Vencimento", "Taxa", "PU (R$)"),
                             (85, 330, 95, 150, 100), 20)
@@ -627,7 +638,7 @@ class App:
     def recarregar_produtos(self):
         meus = []
         for m in self.cart["meus_produtos"]:
-            meus.append(dict(m, isento=True))
+            meus.append(dict(m, isento=m["origem"] in ("LCI", "LCA")))
         self.produtos = self.mercado.get("tesouro", []) + self.mercado.get("debentures", []) + meus
         self.preencher_tabela()
         self.mostrar_status()
@@ -655,9 +666,9 @@ class App:
         self.mapa = {}
         n = 0
         for p in sorted(self.produtos, key=chave, reverse=rev):
-            if origem == "LCI/LCA" and p["origem"] not in ("LCI", "LCA"):
+            if origem == "Bancos" and p["origem"] not in ("LCI", "LCA", "CDB", "Caixinha"):
                 continue
-            if origem not in ("Todos", "LCI/LCA") and p["origem"] != origem:
+            if origem not in ("Todos", "Bancos") and p["origem"] != origem:
                 continue
             if idx_f != "Todos" and IDX_NOME[p["indexador"]] != idx_f:
                 continue
@@ -667,7 +678,7 @@ class App:
             self.mapa[iid] = p
             pu = brl(p["pu"]).replace("R$ ", "") if p.get("pu") else "-"
             self.tv.insert("", "end", iid=iid, tags=("par",) if n % 2 else (),
-                           values=(p["origem"], p["nome"], br_data(p["vencimento"]),
+                           values=(p["origem"], p["nome"], txt_venc(p["vencimento"]),
                                    txt_taxa(p["indexador"], p["taxa"]), pu))
             n += 1
 
@@ -682,11 +693,12 @@ class App:
             return
         p = self.mapa[s[0]]
         self.sel = p
-        info = f"{p['nome']}\n{txt_taxa(p['indexador'], p['taxa'])} · vence {br_data(p['vencimento'])}"
+        info = f"{p['nome']}\n{txt_taxa(p['indexador'], p['taxa'])} · vence {txt_venc(p['vencimento'])}"
         if p.get("minimo"):
             info += f" · mínimo {brl(p['minimo'])}"
         self.lb_sel.configure(text=info, fg=COR["texto"])
-        for e, v in ((self.e_alvo, br_data(p["vencimento"])), (self.e_taxa, f"{p['taxa']:.2f}".replace(".", ","))):
+        alvo_pad = br_data(date.today() + timedelta(days=365)) if diaria(p["vencimento"]) else br_data(p["vencimento"])
+        for e, v in ((self.e_alvo, alvo_pad), (self.e_taxa, f"{p['taxa']:.2f}".replace(".", ","))):
             e.delete(0, "end")
             e.insert(0, v)
         self.v_isento.set(bool(p.get("isento")))
@@ -977,10 +989,10 @@ class App:
         return top
 
     def janela_lci(self):
-        top = self.dialogo("Cadastrar LCI/LCA")
-        rotulo(top, "LCI e LCA não têm cotação pública: cadastre a oferta que você viu.", 9,
+        top = self.dialogo("Cadastrar LCI/LCA/CDB/Caixinha")
+        rotulo(top, "Produtos de banco não têm cotação pública: cadastre a oferta que você viu.\nCaixinha/liquidez diária: deixe o vencimento vazio. LCI/LCA são isentas de IR; CDB e caixinha pagam IR.", 9,
                COR["fraco"]).grid(row=0, column=0, columnspan=2, padx=14, pady=8, sticky="w")
-        cb_tipo = ttk.Combobox(top, values=["LCI", "LCA"], state="readonly", width=14)
+        cb_tipo = ttk.Combobox(top, values=["LCI", "LCA", "CDB", "Caixinha"], state="readonly", width=14)
         cb_tipo.set("LCA")
         e_nome = campo(top, 24, "")
         e_venc = campo(top, 16, br_data(date.today() + timedelta(days=730)))
@@ -995,10 +1007,12 @@ class App:
         def ok():
             try:
                 idx = {"% do CDI": "CDI_PCT", "Prefixado": "PRE", "IPCA +": "IPCA"}[cb_idx.get()]
-                nome = f"{cb_tipo.get()} {e_nome.get().strip() or 'Banco'}"
-                prod = produto(cb_tipo.get(), nome, para_data(e_venc.get()), idx, num(e_tx.get()), isento=True)
+                tipo = cb_tipo.get()
+                nome = f"{tipo} {e_nome.get().strip() or 'Banco'}"
+                venc = para_data(e_venc.get()) if e_venc.get().strip() else DATA_DIARIA
+                prod = produto(tipo, nome, venc, idx, num(e_tx.get()), isento=tipo in ("LCI", "LCA"))
             except ValueError as e:
-                messagebox.showerror("LCI/LCA", str(e), parent=top)
+                messagebox.showerror("Cadastro", str(e), parent=top)
                 return
             self.cart["meus_produtos"] = [m for m in self.cart["meus_produtos"] if m["id"] != prod["id"]] + [prod]
             self.salvar()
