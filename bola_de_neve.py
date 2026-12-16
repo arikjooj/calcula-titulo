@@ -478,8 +478,8 @@ def premissas_bc():
     return out
 
 
-def atualizar_mercado(antigo):
-    """Baixa tudo; o que falhar mantem o que ja estava salvo."""
+def atualizar_mercado(antigo, so_tesouro=False):
+    """Baixa tudo (ou so o Tesouro); o que falhar mantem o que ja estava salvo."""
     novo, erros = dict(antigo), []
     try:
         try:
@@ -489,6 +489,10 @@ def atualizar_mercado(antigo):
         novo.update(tesouro=tes, data_tesouro=data_ref, fonte_tesouro=fonte)
     except Exception as e:
         erros.append(f"Tesouro: {e}")
+    if so_tesouro:
+        if not erros:
+            novo["hora_atualizacao"] = datetime.now().strftime("%H:%M")
+        return novo, erros
     try:
         deb, data_ref = debentures()
         novo.update(debentures=deb, data_debentures=data_ref)
@@ -501,7 +505,20 @@ def atualizar_mercado(antigo):
         erros.append(f"Banco Central: {e}")
     if len(erros) < 3:
         novo["atualizado_em"] = date.today().isoformat()
+        novo["hora_atualizacao"] = datetime.now().strftime("%H:%M")
     return novo, erros
+
+
+AUTO_MINUTOS = 15  # de quanto em quanto tempo o app confere as cotacoes sozinho
+
+
+def mercado_aberto():
+    """Tesouro Direto negocia em dias uteis, 9h30-18h de Brasilia (UTC-3)."""
+    agora = datetime.utcnow() - timedelta(hours=3)
+    d = agora.date()
+    if dias_uteis(d, d + timedelta(days=1)) == 0:
+        return False
+    return (9, 30) <= (agora.hour, agora.minute) <= (18, 15)
 
 
 # ================================================================= interface
@@ -569,8 +586,7 @@ class App:
         self._montar()
         self.recarregar_produtos()
         self.atualizar_bola()
-        if self.mercado.get("atualizado_em") != date.today().isoformat():
-            self.atualizar()
+        self.auto_atualizar()
 
     # ---------------------------------------------------------- base
     def _estilo(self):
@@ -694,6 +710,13 @@ class App:
             meus.append(dict(m, isento=m["origem"] in ("LCI", "LCA")))
         self.produtos = self.mercado.get("tesouro", []) + self.mercado.get("debentures", []) + meus
         self.preencher_tabela()
+        if self.sel:
+            for iid, p in self.mapa.items():
+                if p["id"] == self.sel["id"]:
+                    self.tv.selection_set(iid)
+                    self.tv.see(iid)
+                    self.sel = p
+                    break
         self.mostrar_status()
 
     def mostrar_status(self, extra=""):
@@ -705,6 +728,8 @@ class App:
         if m.get("debentures"):
             partes.append(f"Debêntures ANBIMA: {len(m['debentures'])} ({br_data(m['data_debentures'])})")
         partes.append(f"Selic {pct(p['selic'])} · CDI {pct(p['cdi'])} · IPCA {pct(p['ipca'])}")
+        if m.get("hora_atualizacao"):
+            partes.append(f"🔄 atualizado às {m['hora_atualizacao']} (sozinho a cada {AUTO_MINUTOS} min)")
         self.lb_status.configure(text="   |   ".join(partes) + (f"   {extra}" if extra else ""))
 
     def preencher_tabela(self):
@@ -745,6 +770,9 @@ class App:
         if not s:
             return
         p = self.mapa[s[0]]
+        if self.sel and p["id"] == self.sel["id"]:
+            self.sel = p  # mesma linha (ex.: tabela recarregada): nao mexe no que voce digitou
+            return
         self.sel = p
         info = f"{p['nome']}\n{txt_taxa(p['indexador'], p['taxa'])} · vence {txt_venc(p['vencimento'])}"
         if p.get("minimo"):
@@ -1119,23 +1147,40 @@ class App:
             botao(f, "Usar valores do BC", COR["ciano"], resetar).pack(side="left", padx=4)
 
     # ---------------------------------------------------------- atualizacao
-    def atualizar(self):
+    def atualizar(self, auto=False, so_tesouro=False):
+        if getattr(self, "atualizando", False):
+            return
+        self.atualizando = True
         self.bt_atualizar.configure(state="disabled", text="⏳ Atualizando...")
-        self.mostrar_status("⏳ baixando cotações do dia...")
+        self.mostrar_status("⏳ baixando cotações...")
 
         def trabalho():
-            novo, erros = atualizar_mercado(self.mercado)
-            self.root.after(0, lambda: self.fim_atualizacao(novo, erros))
+            novo, erros = atualizar_mercado(self.mercado, so_tesouro)
+            self.root.after(0, lambda: self.fim_atualizacao(novo, erros, auto))
 
         threading.Thread(target=trabalho, daemon=True).start()
 
-    def fim_atualizacao(self, novo, erros):
+    def auto_atualizar(self):
+        """Roda sozinho: dia novo -> baixa tudo; mercado aberto -> atualiza o Tesouro."""
+        if self.mercado.get("atualizado_em") != date.today().isoformat():
+            self.atualizar(auto=True)
+        elif mercado_aberto():
+            self.atualizar(auto=True, so_tesouro=True)
+        else:
+            self.atualizar_bola()  # recalcula o "tenho hoje" mesmo sem cotacao nova
+        self.root.after(int(AUTO_MINUTOS * 60 * 1000), self.auto_atualizar)
+
+    def fim_atualizacao(self, novo, erros, auto=False):
+        self.atualizando = False
         self.mercado = novo
         gravar_json(F_MERCADO, novo)
         self.bt_atualizar.configure(state="normal", text="🔄 Atualizar dados")
         self.recarregar_produtos()
         self.atualizar_bola()
-        if erros:
+        if erros and auto:
+            self.mostrar_status("⚠ " + " | ".join(e.split(":")[0] for e in erros) +
+                                f" sem atualizar (tento de novo em {AUTO_MINUTOS} min)")
+        elif erros:
             self.mostrar_status("⚠ " + " | ".join(e.split(":")[0] for e in erros) + " sem atualizar")
             messagebox.showwarning("Atualização", "Algumas fontes não responderam (fico com os dados "
                                                   "salvos anteriormente):\n\n" + "\n".join(erros))
