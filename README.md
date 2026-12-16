@@ -4,7 +4,7 @@ Executável em Python (só biblioteca padrão) que:
 
 - baixa todo dia, ao abrir, os títulos do **Tesouro Direto** (site oficial; se falhar, o CSV do Tesouro Transparente), as **debêntures** precificadas pela ANBIMA e Selic/CDI/IPCA do **Banco Central**;
 - deixa você **cadastrar LCI/LCA** (não existe cotação pública delas);
-- **simula** um valor num título até uma data (bruto, IR, IOF, líquido);
+- **simula** um valor num título até uma data (bruto, IR, IOF, líquido), com a opção de **repetir o mesmo aporte todo mês por X meses**;
 - com o check **"Já tenho esse investimento"**, salva a aplicação na carteira a partir da data informada;
 - sem o check, você pode **somar a simulação como novo investimento** na bola de neve;
 - na aba **Minha bola de neve**: quanto você tem hoje, quanto a carteira e os novos investimentos valem numa data, gráfico de crescimento e o botão **"Informar valor do app"** para usar o saldo que aparece na corretora como ponto de partida.

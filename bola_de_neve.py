@@ -9,6 +9,7 @@ import io
 import json
 import os
 import re
+import sys
 import threading
 import unicodedata
 import urllib.request
@@ -119,6 +120,16 @@ def txt_venc(venc):
     return "liquidez diária" if diaria(venc) else br_data(venc)
 
 
+def txt_valor(p):
+    n = int(p.get("meses") or 1)
+    return brl(float(p["valor"])) + (f" × {n}" if n > 1 else "")
+
+
+def recurso(nome):
+    base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(base, nome)
+
+
 def ler_json(caminho, padrao):
     try:
         with open(caminho, "r", encoding="utf-8") as f:
@@ -221,12 +232,47 @@ def fator(idx, taxa, d1, d2, prem):
     raise ValueError("indexador desconhecido: " + str(idx))
 
 
+def somar_meses(d, n):
+    m = d.month - 1 + n
+    a, m = d.year + m // 12, m % 12 + 1
+    dias_mes = (date(a + (m == 12), m % 12 + 1, 1) - timedelta(days=1)).day
+    return date(a, m, min(d.day, dias_mes))
+
+
+def aportes(p):
+    """Quebra uma aplicacao repetida (meses > 1) em aportes mensais ate o vencimento."""
+    ap, venc = para_data(p["data_aplicacao"]), para_data(p["vencimento"])
+    out = []
+    for k in range(int(p.get("meses") or 1)):
+        d = somar_meses(ap, k)
+        if d >= venc:
+            break
+        out.append(dict(p, meses=1, valor_app=None, data_app=None, data_aplicacao=d.isoformat()))
+    return out
+
+
 def projetar(p, alvo, prem):
-    """Valor de uma aplicacao na data alvo. None se ainda nao foi aplicada."""
+    """Valor de uma aplicacao (ou de todos os aportes mensais dela) na data alvo.
+    None se nada foi aplicado ainda."""
     alvo = para_data(alvo)
+    if int(p.get("meses") or 1) > 1:
+        subs = aportes(p)
+        if p.get("valor_app"):
+            d_app = para_data(p["data_app"])
+            antes = [s for s in subs if para_data(s["data_aplicacao"]) <= d_app]
+            est = sum(projetar(s, d_app, prem)["bruto"] for s in antes)
+            aj = float(p["valor_app"]) / est if est else 1.0
+            subs = [dict(s, _ajuste=aj) if s in antes else s for s in subs]
+        rs = [r for r in (projetar(s, alvo, prem) for s in subs) if r]
+        if not rs:
+            return None
+        tot = {k: sum(r[k] for r in rs) for k in ("bruto", "iof", "ir", "liquido", "ganho_liq", "aplicado")}
+        tot["vencido"] = any(r["vencido"] for r in rs)
+        tot["n_aportes"] = len(rs)
+        return tot
     ap = para_data(p["data_aplicacao"])
     venc = para_data(p["vencimento"])
-    if alvo < ap:
+    if alvo < ap or ap >= venc:
         return None
     fim = min(alvo, venc)
     if p.get("valor_app"):
@@ -236,13 +282,14 @@ def projetar(p, alvo, prem):
     f = fator(p["indexador"], float(p["taxa"]), base_d, fim, prem)
     if p.get("origem") == "Tesouro" and prem.get("custodia", 0) > 0:
         f *= (1 - prem["custodia"] / 100) ** ((fim - base_d).days / 365.0)
-    bruto = base_v * f
+    bruto = base_v * f * p.get("_ajuste", 1.0)
     ganho = bruto - float(p["valor"])
     dias = (fim - ap).days
     iof = ganho * IOF[dias - 1] / 100 if (ganho > 0 and 0 < dias < 30) else 0.0
     ir = 0.0 if p.get("isento") else max(ganho - iof, 0) * aliquota_ir(dias)
     return {"bruto": bruto, "iof": iof, "ir": ir, "liquido": bruto - iof - ir,
-            "ganho_liq": bruto - iof - ir - float(p["valor"]), "vencido": alvo > venc}
+            "ganho_liq": bruto - iof - ir - float(p["valor"]), "vencido": alvo > venc,
+            "aplicado": float(p["valor"]), "n_aportes": 1}
 
 
 # ================================================================= coleta de dados
@@ -505,6 +552,11 @@ class App:
         root.geometry("1280x800")
         root.minsize(1100, 680)
         root.configure(bg=COR["fundo"])
+        try:
+            self.icone = tk.PhotoImage(file=recurso("icon.png"))
+            root.iconphoto(True, self.icone)
+        except Exception:
+            pass
         self.mercado = ler_json(F_MERCADO, {})
         self.cart = ler_json(F_CARTEIRA, {})
         for k in ("posicoes", "simulacoes", "meus_produtos"):
@@ -611,6 +663,7 @@ class App:
         form.pack(fill="x", padx=14)
         hoje = br_data(date.today())
         linhas = [("Valor (R$)", "e_valor", "1000,00"), ("Data da aplicação", "e_ap", hoje),
+                  ("Repetir todo mês por (meses)", "e_meses", "1"),
                   ("Simular até (data)", "e_alvo", ""), ("Taxa contratada (%)", "e_taxa", "")]
         for i, (txt, nome, val) in enumerate(linhas):
             rotulo(form, txt).grid(row=i, column=0, sticky="w", pady=4)
@@ -712,26 +765,31 @@ class App:
             ap = para_data(self.e_ap.get())
             alvo = para_data(self.e_alvo.get() or self.sel["vencimento"])
             taxa = num(self.e_taxa.get())
+            meses = int(num(self.e_meses.get() or 1))
+            if meses < 1:
+                raise ValueError("meses tem que ser 1 ou mais")
         except ValueError as e:
             messagebox.showerror("Simulador", f"Confira os campos: {e}")
             return
         pos = {"id": uuid.uuid4().hex[:10], "origem": self.sel["origem"], "nome": self.sel["nome"],
                "vencimento": self.sel["vencimento"], "indexador": self.sel["indexador"],
                "taxa": taxa, "valor": valor, "data_aplicacao": ap.isoformat(),
-               "isento": self.v_isento.get(), "valor_app": None, "data_app": None}
+               "isento": self.v_isento.get(), "valor_app": None, "data_app": None, "meses": meses}
         r = projetar(pos, alvo, self.premissas())
         if r is None:
             messagebox.showerror("Simulador", "A data final é anterior à data da aplicação.")
             return
-        rent = r["ganho_liq"] / valor * 100
+        rent = r["ganho_liq"] / r["aplicado"] * 100
         txt = (f"Em {br_data(min(alvo, para_data(pos['vencimento'])))}"
                f"{'  (no vencimento)' if r['vencido'] or alvo == para_data(pos['vencimento']) else ''}\n"
+               + (f"Aplicado: {r['n_aportes']} × {brl(valor)} = {brl(r['aplicado'])}\n"
+                  if meses > 1 else "") +
                f"Bruto:  {brl(r['bruto'])}\n"
                f"IR:  {brl(r['ir'])}" + (f"   IOF: {brl(r['iof'])}" if r["iof"] else "") + "\n"
                f"Líquido:  {brl(r['liquido'])}\n"
                f"Rendimento líquido:  {brl(r['ganho_liq'])}  (+{pct(rent)})")
         self.lb_res.configure(text=txt, font=(FONTE, 11))
-        self.desenhar_barra(self.barra_sim, valor, max(r["ganho_liq"], 0))
+        self.desenhar_barra(self.barra_sim, r["aplicado"], max(r["ganho_liq"], 0))
         self.bt_somar.pack_forget()
         if self.v_ja_tenho.get():
             self.cart["posicoes"].append(pos)
@@ -739,7 +797,7 @@ class App:
             self.atualizar_bola()
             self.v_ja_tenho.set(False)
             messagebox.showinfo("Carteira", f"Salvo na sua carteira:\n{pos['nome']}\n"
-                                            f"{brl(valor)} aplicados em {br_data(ap)}.")
+                                            f"{txt_valor(pos)} a partir de {br_data(ap)}.")
         else:
             self.ultimo_sim = pos
             self.bt_somar.pack(fill="x", padx=14, pady=6)
@@ -850,10 +908,10 @@ class App:
             tot["hoje"] += vh
             tot["cart"] += va
             if ra:
-                aplicado += float(p["valor"])
+                aplicado += ra["aplicado"]
             app = f"{brl(float(p['valor_app']))} ({br_data(p['data_app'])})" if p.get("valor_app") else "-"
             self.tv_cart.insert("", "end", iid=p["id"], tags=("par",) if i % 2 else (),
-                                values=(p["nome"], br_data(p["data_aplicacao"]), brl(float(p["valor"])),
+                                values=(p["nome"], br_data(p["data_aplicacao"]), txt_valor(p),
                                         txt_taxa(p["indexador"], p["taxa"]), app, brl(vh),
                                         brl(va) + (" ✔venc." if ra and ra["vencido"] else "")))
         self.tv_sim.delete(*self.tv_sim.get_children())
@@ -862,9 +920,9 @@ class App:
             va = ra["liquido"] if ra else 0.0
             tot["novos"] += va
             if ra:
-                aplicado += float(p["valor"])
+                aplicado += ra["aplicado"]
             self.tv_sim.insert("", "end", iid=p["id"], tags=("par",) if i % 2 else (),
-                               values=(p["nome"], br_data(p["data_aplicacao"]), brl(float(p["valor"])),
+                               values=(p["nome"], br_data(p["data_aplicacao"]), txt_valor(p),
                                        txt_taxa(p["indexador"], p["taxa"]),
                                        brl(va) if ra else "ainda não aplicado"))
         total = tot["cart"] + tot["novos"]
